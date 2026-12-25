@@ -35,6 +35,12 @@ Keep the line endings set in `.gitattributes`: `.bat`/`.vbs` CRLF; `.sh`/`.comma
 committed or put in a release zip. Don't delete or copy `identity.json`: it makes this install look like its own bike,
 and Zwift's pairing depends on it.
 
+## Michael's preferences
+
+- Keep the Windows and Mac versions identical in code: every update goes in both.
+- Updates must also reach the running copy. On the main PC that is this repo's `Windows/` folder, so editing here is
+  enough; if the work was done in another clone, copy the changed files here too.
+
 ## Running it
 
 - Set up once with `Start Auto Ride On.bat` (Windows) or `Install.command` (Mac).
