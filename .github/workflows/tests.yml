@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Install zeroconf
+        run: python -m pip install -r Windows/requirements.txt
+      - name: Run the tests
+        run: python -m unittest discover -s tests -v
+      - name: Check that the tests left no files behind
+        shell: bash
+        run: |
+          left=$(git status --porcelain --ignored)
+          if [ -n "$left" ]; then echo "$left"; exit 1; fi
