@@ -6,7 +6,7 @@ Runs the virtual controller and watches the corner window, which runs as its own
   * if the window freezes (no heartbeat for 15 s), it is closed and reopened
   * closing the window yourself (the X) quits the whole app
   * starting the app again while it's running just brings the window back
-  * if the controller can't start, the window stays open and shows why
+  * if the controller stops or can't start, the window shows why while it is started again
 """
 import asyncio
 import json
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -27,6 +28,7 @@ FROZEN_AFTER = 15      # seconds without a heartbeat from the window = frozen
 CHECK_EVERY = 2        # seconds between health checks
 QUICK_EXIT = 5         # a window that dies this soon after opening counts as a crash loop...
 MAX_BACKOFF = 60       # ...and is reopened after 2, 4, 8 ... up to 60 s instead of straight away
+STEADY_AFTER = 60      # a controller that ran this long before stopping is restarted quickly again
 
 
 def already_running():
@@ -119,15 +121,16 @@ class Supervisor:
         self.kill_gui()
 
 
-async def serve_status_only():
-    """The controller stopped: keep answering the window so it can show the error."""
+async def serve_status_only(seconds):
+    """The controller stopped: keep answering the window so it can show the error until the next try."""
+    server = None
     try:
         server = await asyncio.start_server(ar.CONTROL.handle, "127.0.0.1", ar.CONTROL_PORT)
     except OSError as e:
         ar.log(f"Couldn't open the window connection either: {e}")
-        return
-    async with server:
-        await server.serve_forever()
+    await asyncio.sleep(seconds)
+    if server:
+        server.close()
 
 
 def main():
@@ -139,17 +142,24 @@ def main():
     ar.STATUS.enabled = ar.load_enabled()
 
     def engine():
-        try:
-            asyncio.run(ar.main([]))
-        except OSError as e:
-            in_use = e.errno in (48, 98, 10048) or getattr(e, "winerror", None) == 10048
-            ar.STATUS.error = ("Couldn't start: Auto Ride On is already running in another window"
-                               if in_use else f"Couldn't start: {e}")
-        except Exception as e:
-            ar.STATUS.error = f"Error: {e}"
-        ar.STATUS.error = ar.STATUS.error or "The controller stopped unexpectedly"
-        ar.log(ar.STATUS.error)
-        asyncio.run(serve_status_only())
+        failures = 0                   # in a row, without a steady run in between
+        while True:
+            started = time.monotonic()
+            error = "The controller stopped unexpectedly"
+            try:
+                asyncio.run(ar.main([]))
+            except OSError as e:
+                in_use = e.errno in (48, 98, 10048) or getattr(e, "winerror", None) == 10048
+                error = ("Couldn't start: Auto Ride On is already running in another window"
+                         if in_use else f"Couldn't start: {e}")
+            except Exception as e:
+                error = f"Error: {e}"
+                ar.log(traceback.format_exc().rstrip(), console=False)
+            failures = 1 if time.monotonic() - started > STEADY_AFTER else failures + 1
+            delay = min(MAX_BACKOFF, 2 ** failures)
+            ar.STATUS.error = error        # cleared once the controller is running again
+            ar.log(f"{error} - trying again in {delay}s")
+            asyncio.run(serve_status_only(delay))
 
     threading.Thread(target=engine, daemon=True).start()
     # give the engine a moment to open its control port before the window connects

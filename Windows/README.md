@@ -19,6 +19,8 @@ By Michael B.
   press, each rider counted once per ride.
 - Health check: if the window crashes or freezes it reopens within seconds; closing it
   with the × quits.
+- Recovers by itself: if the controller stops, the window shows why while it is started again,
+  and if the computer changes network Zwift can find it again within seconds.
 - Every install creates its own serial number, device ID and network address on first run,
   so each copy looks like a different bike to Zwift.
 

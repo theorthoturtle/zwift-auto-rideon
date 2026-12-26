@@ -176,6 +176,8 @@ class Log:
         self.lock = threading.Lock()
 
     def open(self):
+        if self.f is not None:         # restarting after an error: keep the log that explains it
+            return
         self.f = open(LOG_PATH, "w", encoding="utf-8")
         self.last_flush = time.monotonic()
 
@@ -398,6 +400,7 @@ class Sauce:
         u = urllib.parse.urlparse(base)
         self.host, self.port = u.hostname or "127.0.0.1", u.port or 80
         self.local = threading.local()
+        self.unexpected = set()        # requests whose odd answers have already been logged
 
     def get(self, path, timeout=2.0):
         for attempt in (1, 2):                      # retry once on a stale kept-alive connection
@@ -414,8 +417,27 @@ class Sauce:
                 self.local.conn = None
         return None
 
+    def understood(self, read):
+        """read()'s result, or None (as if Sauce weren't running) if Sauce's answer isn't what it expects."""
+        try:
+            result = read()
+        except Exception as e:
+            if read.__name__ not in self.unexpected:
+                self.unexpected.add(read.__name__)
+                log(f"Sauce sent an unexpected answer ({read.__name__.strip('_')}: {e!r}) - carrying on without it")
+            return None
+        self.unexpected.discard(read.__name__)
+        return result
+
     def in_ride(self):
         """True if Sauce has live ride data for you (moving or stopped), False if not, None if unreachable."""
+        return self.understood(self._in_ride)
+
+    def nearby_rideons(self):
+        """{athleteId: (Ride Ons received, |gap s|)} for nearby riders (not you), or None."""
+        return self.understood(self._nearby_rideons)
+
+    def _in_ride(self):
         ad = self.get("/api/athlete/v1/self", timeout=1.5)
         if ad is None:
             return None
@@ -426,8 +448,7 @@ class Sauce:
             age = time.time() * 1000 - ad["updated"]
         return age is not None and age < 5000
 
-    def nearby_rideons(self):
-        """{athleteId: (Ride Ons received, |gap s|)} for nearby riders (not you), or None."""
+    def _nearby_rideons(self):
         data = self.get("/api/nearby/v2?resource=state")
         if not isinstance(data, list):
             return None
@@ -633,7 +654,10 @@ class ControlServer:
 CONTROL = ControlServer()
 
 
-# =================================================================== main ==
+# ============================================================ advertising ==
+ADDRESS_CHECK_EVERY = 5        # seconds between checks that the advertised address is still ours
+
+
 def local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -645,6 +669,75 @@ def local_ip():
         s.close()
 
 
+def has_address(ip):
+    """True if this computer still has this address (only an address of its own can be bound)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind((ip, 0))
+            return True
+        except OSError:
+            return False
+
+
+class Advert:
+    """The mDNS advertisement Zwift finds the controller by."""
+
+    def __init__(self, identity):
+        self.identity = identity
+        self.zc = None
+        self.info = None
+        self.ip = None
+
+    async def start(self):
+        name = self.identity.name
+        self.ip = local_ip()
+        self.info = ServiceInfo(
+            "_wahoo-fitness-tnp._tcp.local.",
+            f"{name}._wahoo-fitness-tnp._tcp.local.",
+            addresses=[socket.inet_aton(self.ip)],
+            port=DIRCON_PORT,
+            properties={"mac-address": self.identity.mac.replace(":", "-"),
+                        "serial-number": self.identity.serial[2:],
+                        "ble-service-uuids": "0xFC82"},
+            server=f"{name.replace(' ', '-').lower()}.local.",
+        )
+        self.zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+        await self.zc.async_register_service(self.info, strict=False)   # Wahoo's type is longer than mDNS allows
+        log(f'Advertising "{name}" on {self.ip}:{DIRCON_PORT}')
+
+    async def stop(self):
+        zc, self.zc = self.zc, None
+        if zc is None:
+            return
+        try:
+            await zc.async_unregister_service(self.info)
+        except Exception as e:                    # e.g. never registered, or its network has gone
+            log(f"Couldn't withdraw the old advertisement: {e!r}", console=False)
+        finally:
+            await zc.async_close()
+
+    async def watch(self):
+        """Advertise again when the computer gets a new address. An address that still works is kept,
+        so connecting a VPN doesn't move the controller."""
+        lost = False                              # the advertised address went away
+        while True:
+            await asyncio.sleep(ADDRESS_CHECK_EVERY)
+            if self.ip != "127.0.0.1" and not has_address(self.ip) and not lost:
+                lost = True
+                log(f"This computer no longer has the address {self.ip}")
+            if not (lost or self.ip == "127.0.0.1") or local_ip() == "127.0.0.1":
+                continue                          # nothing to fix, or no network to advertise on yet
+            try:
+                # start over rather than update: zeroconf's sockets belong to the old network
+                await self.stop()
+                await self.start()
+                lost = False
+            except Exception as e:
+                lost = True
+                log(f"Couldn't advertise on the new address, trying again: {e!r}")
+
+
+# =================================================================== main ==
 async def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--min", type=float, default=8, help="shortest wait between Ride Ons (s)")
@@ -664,37 +757,31 @@ async def main(argv=None):
 
     ctl = Controller(identity, hold_seconds=args.hold)
     STATUS.controller = ctl
-    server = await asyncio.start_server(ctl.handle, "0.0.0.0", DIRCON_PORT)
-    control = await asyncio.start_server(CONTROL.handle, "127.0.0.1", CONTROL_PORT)
-
-    ip = local_ip()
-    info = ServiceInfo(
-        "_wahoo-fitness-tnp._tcp.local.",
-        f"{identity.name}._wahoo-fitness-tnp._tcp.local.",
-        addresses=[socket.inet_aton(ip)],
-        port=DIRCON_PORT,
-        properties={"mac-address": identity.mac.replace(":", "-"),
-                    "serial-number": identity.serial[2:],
-                    "ble-service-uuids": "0xFC82"},
-        server=f"{identity.name.replace(' ', '-').lower()}.local.",
-    )
-    zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
-    await zc.async_register_service(info, strict=False)   # Wahoo's service type is longer than mDNS allows
-    log(f'Advertising "{identity.name}" on {ip}:{DIRCON_PORT}')
-    log("In Zwift: Pair Devices > Controls > pick it. Ctrl-C to quit.")
-
-    sauce = None if args.no_sauce else Sauce(args.sauce)
-    watcher = RideOnWatcher(sauce) if sauce else None
-    tasks = [server.serve_forever(), control.serve_forever(), ctl.keepalive(),
-             ride_on_loop(ctl, args, sauce, watcher)]
-    if sauce:
-        tasks += [ride_watch(sauce), watcher.run()]
+    advert = Advert(identity)
+    servers, tasks = [], []
     try:
-        async with server, control:
-            await asyncio.gather(*tasks)
+        servers.append(await asyncio.start_server(ctl.handle, "0.0.0.0", DIRCON_PORT))
+        servers.append(await asyncio.start_server(CONTROL.handle, "127.0.0.1", CONTROL_PORT))
+        await advert.start()
+        log("In Zwift: Pair Devices > Controls > pick it. Ctrl-C to quit.")
+        STATUS.error = None                       # running (again)
+
+        sauce = None if args.no_sauce else Sauce(args.sauce)
+        watcher = RideOnWatcher(sauce) if sauce else None
+        jobs = [ctl.keepalive(), advert.watch(), ride_on_loop(ctl, args, sauce, watcher)]
+        if sauce:
+            jobs += [ride_watch(sauce), watcher.run()]
+        tasks += [asyncio.ensure_future(j) for j in jobs]
+        await asyncio.gather(*tasks)
     finally:
-        await zc.async_unregister_service(info)
-        await zc.async_close()
+        # Leave nothing behind, so the app can start the controller again. Don't wait for the servers
+        # to close: that waits for Zwift to hang up. asyncio.run() ends the open connections.
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for server in servers:
+            server.close()
+        await advert.stop()
 
 
 if __name__ == "__main__":
