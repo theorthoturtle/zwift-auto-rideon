@@ -46,4 +46,8 @@ and Zwift's pairing depends on it.
 - Set up once with `Start Auto Ride On.bat` (Windows) or `Install.command` (Mac).
 - Debug from `Windows/` with `.venv\Scripts\python auto_rideon.py --verbose`; the log is `auto_rideon.log`.
 - `Windows/` is a live install as well as source. Check that the app isn't in use before restarting it.
-- There is no automated test suite. Syntax-check with `python -m py_compile <file>`, then try it in Zwift.
+- Run the tests from the repo root, using a Python that has `zeroconf` (on Windows, the app's own):
+  `Windows\.venv\Scripts\python -m unittest discover -s tests`. They need neither Zwift nor Sauce, are safe beside a
+  running app, and also check that the two folders match and that every Python file compiles. GitHub runs them on
+  Windows and macOS for each pull request and each push to `main`. They don't replace trying a change in Zwift.
+- Keep `tests/` at the repo root, outside `Windows/` and `MacOS/`, so it stays out of the release zips.
